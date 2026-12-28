@@ -1,0 +1,161 @@
+name: Deploy to EC2
+
+on:
+  workflow_run:
+    workflows:
+      - CI - Build & Push
+    types:
+      - completed
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: >-
+      github.event.workflow_run.conclusion == 'success'
+
+    runs-on: ubuntu-latest
+
+    steps:
+      # Step 1: Configure SSH
+      - name: Configure SSH
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$EC2_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
+
+      # Step 2: Login to Docker Hub on EC2
+      - name: Login to Docker Hub
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          echo "$DOCKERHUB_TOKEN" | ssh \
+            -i ~/.ssh/deploy_key \
+            $EC2_USER@$EC2_HOST \
+            "docker login -u '$DOCKERHUB_USERNAME' --password-stdin"
+
+      # Step 3: Pull and deploy Docker image
+      - name: Deploy Application
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          FULL_SHA: ${{ github.event.workflow_run.head_sha }}
+          DEPLOYMENT_ID: ${{ github.run_id }}
+        run: |
+          ssh -i ~/.ssh/deploy_key $EC2_USER@$EC2_HOST \
+            "FULL_SHA='$FULL_SHA' DOCKERHUB_USERNAME='$DOCKERHUB_USERNAME' DEPLOYMENT_ID='$DEPLOYMENT_ID' bash -s" <<'EOF'
+
+            set -Eeuo pipefail
+
+            # Identify Docker image
+            SHORT_SHA="${FULL_SHA:0:7}"
+            IMAGE="$DOCKERHUB_USERNAME/nodejs-ec2:$SHORT_SHA"
+
+            # Identify currently running container image
+            OLD_IMAGE=$(docker inspect \
+              --format='{{.Config.Image}}' \
+              app-skeleton 2>/dev/null || true)
+
+            echo "Previous image: ${OLD_IMAGE:-None}"
+            echo "New image: $IMAGE"
+
+            # Pull image from Docker Hub
+            docker pull "$IMAGE"
+
+            # Remove previous container
+            docker rm -f nodejs-ec2 || true
+
+            # Start new container
+            docker run -d \
+              --name nodejs-ec2 \
+              --restart unless-stopped \
+              -p 3000:3000 \
+              -e APP_ENV=development \
+              -e APP_VERSION="$SHORT_SHA" \
+              -e APP_REGION=aws \
+              -e INSTANCE_ID=$(hostname) \
+              -e DEPLOYMENT_ID="$DEPLOYMENT_ID" \
+              -e LOG_LEVEL=info \
+              -e PORT=3000 \
+              "$IMAGE"
+
+            # Health check with retry
+            HEALTHY=false
+
+            for i in $(seq 1 12); do
+              if curl -fsS http://localhost:3000/api/health \
+                 && curl -fsS http://localhost:3000/api/ready; then
+                HEALTHY=true
+                break
+              fi
+
+              echo "Health check attempt $i failed. Retrying..."
+              sleep 5
+            done
+
+            # Deployment successful
+            if [ "$HEALTHY" = true ]; then
+              echo "Deployment successful: $IMAGE"
+              exit 0
+            fi
+
+            # New deployment failed
+            echo "New deployment failed. Starting rollback..."
+
+            docker logs app-skeleton || true
+
+            # Remove failed container
+            docker rm -f app-skeleton || true
+
+            # Restore previous version
+            if [ -n "$OLD_IMAGE" ]; then
+
+              echo "Restoring previous image: $OLD_IMAGE"
+
+              docker run -d \
+                --name nodejs-ec2 \
+                --restart unless-stopped \
+                -p 3000:3000 \
+                -e APP_ENV=development \
+                -e APP_VERSION=rollback \
+                -e APP_REGION=aws \
+                -e INSTANCE_ID="$(hostname)" \
+                -e DEPLOYMENT_ID=rollback \
+                -e LOG_LEVEL=info \
+                -e PORT=3000 \
+                "$OLD_IMAGE"
+
+              echo "Rollback completed. Previous version restored."
+
+            else
+              echo "No previous image found. Rollback unavailable on first deployment."
+            fi
+
+            # Mark GitHub Actions deployment as failed
+            exit 1
+
+          EOF
+
+      # Step 4: Verify deployment
+      - name: Verify Deployment
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          ssh -i ~/.ssh/deploy_key $EC2_USER@$EC2_HOST '
+            sleep 5
+            curl --fail http://localhost:3000/api/health
+            curl --fail http://localhost:3000/api/ready
+          '
+
