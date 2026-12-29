@@ -1,0 +1,9 @@
+.env
+node_modules/
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+*.tfvars
+.terraform.lock.hcl
+
